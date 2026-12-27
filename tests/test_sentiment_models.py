@@ -55,6 +55,27 @@ def test_empty_text_returns_neutral():
 
     assert result["label"] == "neutral"
     assert result["score"] == 0.0
+    assert result["probabilities"]["neutral"] == 1.0
+
+
+def test_vader_result_includes_probabilities():
+    model = FinancialSentimentModel(prefer_finbert=False)
+    result = model.score("The company reported excellent growth and profits.")
+
+    assert set(result["probabilities"]) == {
+        "positive",
+        "negative",
+        "neutral",
+    }
+    assert abs(sum(result["probabilities"].values()) - 1.0) < 0.01
+
+
+def test_invalid_finbert_weight_raises_error():
+    with pytest.raises(ValueError):
+        FinancialSentimentModel(
+            prefer_finbert=False,
+            finbert_weight=1.5,
+        )
 
 
 def test_empty_articles_return_empty_result():

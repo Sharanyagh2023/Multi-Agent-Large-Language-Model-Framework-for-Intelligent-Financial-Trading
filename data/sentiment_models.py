@@ -33,11 +33,19 @@ class FinancialSentimentModel:
 
     MODEL_NAME = "ProsusAI/finbert"
 
-    def __init__(self, prefer_finbert: bool = True) -> None:
+    def __init__(
+        self,
+        prefer_finbert: bool = True,
+        finbert_weight: float = 0.75,
+    ) -> None:
+        if not 0.0 <= finbert_weight <= 1.0:
+            raise ValueError("finbert_weight must be between 0.0 and 1.0")
+
         self.backend = "vader"
         self.pipeline = None
         self.vader = SentimentIntensityAnalyzer()
         self.load_error: Optional[str] = None
+        self.finbert_weight = finbert_weight
 
         if prefer_finbert:
             self._load_finbert()
@@ -92,7 +100,91 @@ class FinancialSentimentModel:
         else:
             label = "neutral"
 
-        return label, compound
+        positive = max(compound, 0.0)
+        negative = max(-compound, 0.0)
+        neutral = max(0.0, 1.0 - positive - negative)
+        probabilities = {
+            "positive": round(positive, 4),
+            "negative": round(negative, 4),
+            "neutral": round(neutral, 4),
+        }
+
+        confidence = max(probabilities.values())
+
+        return label, compound, probabilities, confidence
+
+    @staticmethod
+    def _extract_finbert_probabilities(result: Any) -> Dict[str, float]:
+        """Convert a Hugging Face result into three normalized probabilities."""
+
+        if isinstance(result, list):
+            rows = result
+        elif isinstance(result, dict):
+            rows = [result]
+        elif isinstance(result, tuple):
+            rows = list(result)
+        else:
+            rows = []
+
+        if len(rows) == 1 and isinstance(rows[0], list):
+            rows = rows[0]
+
+        probabilities = {"positive": 0.0, "negative": 0.0, "neutral": 0.0}
+
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
+
+            label = FinancialSentimentModel._normalize_label(
+                str(row.get("label", ""))
+            )
+            probabilities[label] += float(row.get("score", 0.0))
+
+        total = sum(probabilities.values())
+
+        if total <= 0.0:
+            return {"positive": 0.0, "negative": 0.0, "neutral": 1.0}
+
+        return {
+            label: round(probability / total, 6)
+            for label, probability in probabilities.items()
+        }
+
+    def _blend_scores(
+        self,
+        finbert_probabilities: Dict[str, float],
+        vader_probabilities: Dict[str, float],
+        vader_score: float,
+    ) -> tuple[str, float, Dict[str, float]]:
+        """Blend FinBERT class probabilities with VADER polarity evidence."""
+
+        vader_weight = 1.0 - self.finbert_weight
+        probabilities = {
+            label: round(
+                self.finbert_weight * finbert_probabilities[label]
+                + vader_weight * vader_probabilities[label],
+                6,
+            )
+            for label in ("positive", "negative", "neutral")
+        }
+
+        finbert_signed_score = (
+            finbert_probabilities["positive"]
+            - finbert_probabilities["negative"]
+        )
+        blended_score = (
+            self.finbert_weight * finbert_signed_score
+            + vader_weight * vader_score
+        )
+
+        if blended_score >= 0.05:
+            label = "positive"
+        elif blended_score <= -0.05:
+            label = "negative"
+        else:
+            label = "neutral"
+
+        return label, blended_score, probabilities
 
     def score(self, text: str) -> Dict[str, Any]:
         """
@@ -111,6 +203,11 @@ class FinancialSentimentModel:
                 "label": "neutral",
                 "score": 0.0,
                 "model_confidence": None,
+                "probabilities": {
+                    "positive": 0.0,
+                    "negative": 0.0,
+                    "neutral": 1.0,
+                },
                 "backend": self.backend,
                 "inference_ms": 0.0,
             }
@@ -120,37 +217,53 @@ class FinancialSentimentModel:
         if self.backend == "finbert" and self.pipeline is not None:
 
             try:
-                result = self.pipeline(
-                    text,
-                    truncation=True,
-                    max_length=512,
-                )[0]
+                try:
+                    result = self.pipeline(
+                        text,
+                        truncation=True,
+                        max_length=512,
+                        top_k=None,
+                    )
+                except TypeError:
+                    result = self.pipeline(
+                        text,
+                        truncation=True,
+                        max_length=512,
+                    )
 
-                label = self._normalize_label(result["label"])
-                probability = float(result["score"])
-
-                if label == "positive":
-                    sentiment_score = probability
-
-                elif label == "negative":
-                    sentiment_score = -probability
-
-                else:
-                    sentiment_score = 0.0
+                finbert_probabilities = self._extract_finbert_probabilities(
+                    result
+                )
+                _, vader_score, vader_probabilities, _ = (
+                    self._score_vader(text)
+                )
+                label, sentiment_score, probabilities = self._blend_scores(
+                    finbert_probabilities,
+                    vader_probabilities,
+                    vader_score,
+                )
+                model_confidence = max(probabilities.values())
 
                 backend = "finbert"
-                model_confidence = probability
 
             except Exception:
                 # Keep the analyst operational if FinBERT inference fails.
-                label, sentiment_score = self._score_vader(text)
+                (
+                    label,
+                    sentiment_score,
+                    probabilities,
+                    model_confidence,
+                ) = self._score_vader(text)
                 backend = "vader"
-                model_confidence = None
 
         else:
-            label, sentiment_score = self._score_vader(text)
+            (
+                label,
+                sentiment_score,
+                probabilities,
+                model_confidence,
+            ) = self._score_vader(text)
             backend = "vader"
-            model_confidence = None
 
         inference_ms = (perf_counter() - start) * 1000
 
@@ -162,6 +275,7 @@ class FinancialSentimentModel:
                 if model_confidence is not None
                 else None
             ),
+            "probabilities": probabilities,
             "backend": backend,
             "inference_ms": round(inference_ms, 2),
         }
@@ -203,6 +317,8 @@ def aggregate_sentiment(
     weighted_total = 0.0
     total_weight = 0.0
     total_inference_ms = 0.0
+    weighted_model_confidence = 0.0
+    model_confidence_weight = 0.0
 
     scored_articles = []
     sources = set()
@@ -269,6 +385,10 @@ def aggregate_sentiment(
         total_weight += weight
 
         total_inference_ms += result["inference_ms"]
+        model_confidence = result.get("model_confidence")
+        if model_confidence is not None:
+            weighted_model_confidence += float(model_confidence) * weight
+            model_confidence_weight += weight
 
         counts[label] += 1
         backend_counts[result["backend"]] += 1
@@ -287,6 +407,7 @@ def aggregate_sentiment(
             "weight": round(weight, 4),
             "backend": result["backend"],
             "model_confidence": result["model_confidence"],
+            "probabilities": result.get("probabilities"),
         })
 
     # Return no view if no valid articles remain.
@@ -303,6 +424,17 @@ def aggregate_sentiment(
         1.0,
         article_count / 10.0,
     )
+    average_model_confidence = (
+        weighted_model_confidence / model_confidence_weight
+        if model_confidence_weight > 0
+        else 0.0
+    )
+    source_diversity = min(1.0, source_count / 5.0)
+    evidence_confidence = (
+        0.55 * article_confidence
+        + 0.30 * average_model_confidence
+        + 0.15 * source_diversity
+    )
 
     return {
         "weighted_score": round(weighted_score, 3),
@@ -314,9 +446,15 @@ def aggregate_sentiment(
         "source_count": source_count,
 
         "confidence": round(article_confidence, 3),
+        "evidence_confidence": round(evidence_confidence, 3),
+        "average_model_confidence": round(
+            average_model_confidence,
+            3,
+        ),
         "confidence_basis": (
             "Article coverage: min(valid article count / 10, 1.0). "
-            "Not a calibrated probability."
+            "Evidence confidence blends coverage, source diversity, "
+            "and model confidence; it is not a calibrated probability."
         ),
 
         "positive_articles": counts["positive"],
