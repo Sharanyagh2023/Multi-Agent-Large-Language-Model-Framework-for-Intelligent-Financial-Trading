@@ -66,9 +66,33 @@ class BaseAgent(ABC):
             return self._invoke_ollama(messages, output_schema)
 
         try:
-            structured_llm = self.llm.with_structured_output(output_schema)
+            module = type(self.llm).__module__.lower()
+
+            if "langchain_groq" in module:
+                structured_llm = self.llm.with_structured_output(
+                    output_schema,
+                    method="json_schema",
+                    strict=True,
+                )
+            else:
+                structured_llm = self.llm.with_structured_output(output_schema)
+
             return structured_llm.invoke(messages)
         except Exception as exc:
+            if (
+                "langchain_groq" in type(self.llm).__module__.lower()
+                and self._is_groq_output_parse_error(exc)
+            ):
+                self.logger.warning(
+                    "Groq JSON Schema output could not be parsed; "
+                    "retrying with function calling."
+                )
+                structured_llm = self.llm.with_structured_output(
+                    output_schema,
+                    method="function_calling",
+                )
+                return structured_llm.invoke(messages)
+
             if not self._is_fallback_error(exc):
                 raise
 
@@ -176,6 +200,29 @@ class BaseAgent(ABC):
             indicator in message
             for indicator in quota_or_rate_limit + token_or_context_limit
         )
+
+    @staticmethod
+    def _is_groq_output_parse_error(exc: Exception) -> bool:
+        """Recognize Groq's structured-output generation failure."""
+
+        message_parts = [str(exc).lower()]
+        error_code = getattr(exc, "code", None)
+
+        if error_code is not None:
+            message_parts.append(str(error_code).lower())
+
+        body = getattr(exc, "body", None)
+
+        if isinstance(body, dict):
+            error = body.get("error", body)
+            if isinstance(error, dict):
+                message_parts.extend(
+                    str(error[key]).lower()
+                    for key in ("code", "type", "message")
+                    if error.get(key) is not None
+                )
+
+        return "output_parse_failed" in " ".join(message_parts)
 
     def _get_ollama_fallback(self) -> BaseChatModel:
         """Create the local model once per agent."""
