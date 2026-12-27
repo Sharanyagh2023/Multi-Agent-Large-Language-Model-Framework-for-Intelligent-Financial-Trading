@@ -34,17 +34,23 @@ llms:
     temperature: 0.2
     max_tokens: 2048
 
-default_llm: azure_gpt
+  groq:
+    provider: groq
+    model: openai/gpt-oss-20b
+    api_key: ${GROQ_API_KEY}
+    temperature: 0.2
+
+default_llm: groq
 
 
 # The web UI's chat assistant can be overridden too, with the key "chat_assistant".
 agents:
-  fundamental_analyst: azure_gpt
-  technical_analyst: azure_gpt
-  sentiment_analyst: azure_gpt
-  news_analyst: azure_gpt
-  trader: azure_gpt
-  risk_manager: azure_gpt
+  fundamental_analyst: groq
+  technical_analyst: groq
+  sentiment_analyst: groq
+  news_analyst: groq
+  trader: groq
+  risk_manager: groq
 
 # Phase 1 supports the Indian market only. To add a market later, add a block here
 # (same keys) and point "active_market" at it.

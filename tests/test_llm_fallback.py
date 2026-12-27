@@ -1,5 +1,5 @@
 
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock, call, patch
 
 import pytest
 from langchain_core.language_models.chat_models import BaseChatModel
@@ -106,3 +106,31 @@ def test_ordinary_error_is_not_a_fallback_error():
     error = ValueError("Unexpected application bug")
 
     assert not BaseAgent._is_fallback_error(error)
+
+
+def test_groq_output_parse_failure_retries_with_function_calling():
+    parse_error = Exception("Groq output_parse_failed")
+    parse_error.body = {"error": {"code": "output_parse_failed"}}
+    expected = ExampleOutput(answer="parsed response")
+    structured_llm = MagicMock()
+    structured_llm.invoke.side_effect = [parse_error, expected]
+
+    class GroqMock:
+        __module__ = "langchain_groq.chat_models"
+
+        def __init__(self):
+            self.with_structured_output = MagicMock(
+                return_value=structured_llm
+            )
+
+    groq_llm = GroqMock()
+    agent = DummyAgent(llm=groq_llm)
+
+    with patch.object(agent, "_cloud_credentials_missing", return_value=False):
+        result = agent.ask_llm("system", "user", ExampleOutput)
+
+    assert result == expected
+    assert groq_llm.with_structured_output.call_args_list == [
+        call(ExampleOutput, method="json_schema", strict=True),
+        call(ExampleOutput, method="function_calling"),
+    ]
